@@ -722,8 +722,8 @@
             const rawMode = data.roomMode === "travel" || data.roomMode === "triptab" ? "travel" : "daily";
             setGroupName(data.groupName || (rawMode === "travel" ? "東京之旅 ✈️" : "日常飯局夾錢 🍱"));
 
-            // 凡已存在的海外旅遊房皆由 Pro 用戶建立，除非明確為 false，否則視為 Pro 共享房間
-            const remoteIsProRoom = rawMode === "travel" ? (data.isProRoom !== false) : !!data.isProRoom;
+            // 凡已存在的海外旅遊房皆視為 Pro 共享房間（免費用戶不可自行建立新旅遊房）
+            const remoteIsProRoom = rawMode === "travel" ? true : !!data.isProRoom;
             if (rawMode === "travel" && isPro && data.isProRoom !== true) {
               db.ref(`copay_rooms/${roomId}`).update({ isProRoom: true });
               setIsProRoom(true);
@@ -969,7 +969,7 @@
         setShowCreateRoomModal(false);
       };
 
-      // 修正：輸入已存在的房間代碼時直接進入（與按邀請連結行為一致），不再對已存在的 Pro 旅遊房彈出付費牆
+      // 輸入已存在的房間代碼時直接進入（與按邀請連結行為一致）
       const handleJoinRoomByCode = (e) => {
         e.preventDefault();
         const cleanCode = sanitizeRoomId(joinRoomCodeInput);
@@ -978,37 +978,17 @@
         db.ref(`copay_rooms/${cleanCode}`).once("value", (snapshot) => {
           const remoteData = snapshot.val();
           if (!remoteData) return alert("找不到此房間！");
-          const remoteMode = remoteData.roomMode === "travel" || remoteData.roomMode === "triptab" ? "travel" : "daily";
-          const remoteIsProRoom = remoteMode === "travel" ? (remoteData.isProRoom !== false) : !!remoteData.isProRoom;
-
-          if (remoteMode === "travel" && !isPro && !remoteIsProRoom) {
-            triggerPaywall(null, `房間 #${cleanCode} 屬於「Copay Travel 海外旅遊房間」。請先解鎖！`, () => {
-              setRoomId(cleanCode); setJoinRoomCodeInput(""); setActiveTab("expenses");
-            });
-            return;
-          }
-          setRoomId(cleanCode); setJoinRoomCodeInput(""); setActiveTab("expenses");
+          setRoomId(cleanCode);
+          setJoinRoomCodeInput("");
+          setActiveTab("expenses");
         });
       };
 
-      // 修正：點擊房間列表中的旅遊房時，改以雲端實時狀態為準，避免因本機舊快取誤彈付費牆
+      // 點擊房間列表中的旅遊房時直接驗證存在並切換
       const handleSwitchToTravelRoom = (r) => {
-        if (isPro) {
-          setRoomId(r.id);
-          setActiveTab("expenses");
-          return;
-        }
         db.ref(`copay_rooms/${r.id}`).once("value", (snapshot) => {
-          const remoteData = snapshot.val();
-          if (!remoteData) {
+          if (!snapshot.val()) {
             alert("找不到此房間，可能已被刪除！");
-            return;
-          }
-          const remoteIsProRoom = remoteData.isProRoom !== false;
-          if (!remoteIsProRoom) {
-            triggerPaywall(null, "此房間並未升級為 Pro 房間，請先解鎖 Copay Travel！", () => {
-              setRoomId(r.id); setActiveTab("expenses");
-            });
             return;
           }
           setRoomId(r.id);
@@ -1199,7 +1179,7 @@
 
       const toggleDayCollapse = (dateKey) => setCollapsedDays(prev => ({ ...prev, [dateKey]: !prev[dateKey] }));
 
-      // 修正：改以 0.1 HKD（毫子整數）進行債務對沖結算，保留小數點後一位，減少墊支人收款誤差
+      // 以 0.1 HKD（毫子整數）進行債務對沖結算，保留小數點後一位，減少墊支人收款誤差
       const settlement = useMemo(() => {
         const balances = {}; const deletedPayersNegative = {};
         members.forEach(m => balances[m] = isTravelMode ? (Number(poolContributions[m]) || 0) : 0);
