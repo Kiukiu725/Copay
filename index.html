@@ -230,6 +230,19 @@
     const POOL_PAYER_KEY = "🏦 公數錢包";
     const ADSENSE_CLIENT_ID = "ca-pub-5112577779634426";
 
+    const roundTo1 = (num) => {
+      const n = Number(num) || 0;
+      const r = Math.round(n * 10) / 10;
+      return Object.is(r, -0) ? 0 : r;
+    };
+
+    const formatHKD = (num) => {
+      return roundTo1(num).toLocaleString("en-US", {
+        minimumFractionDigits: 1,
+        maximumFractionDigits: 1
+      });
+    };
+
     const formatDateUK = (isoDateStr) => {
       if (!isoDateStr || typeof isoDateStr !== "string") return "";
       const parts = isoDateStr.split("-");
@@ -276,7 +289,7 @@
         }
       } catch (e) {}
       const firstId = generateRandomRoomId();
-      const initial = [{ id: firstId, name: "日常飯局夾錢 🍱", mode: "daily" }];
+      const initial = [{ id: firstId, name: "日常飯局夾錢 🍱", mode: "daily", isProRoom: false }];
       localStorage.setItem("copay_brand_rooms_v1", JSON.stringify(initial));
       return initial;
     };
@@ -605,7 +618,7 @@
           if (hasChanges) {
             if (validRooms.length === 0) {
               const firstId = generateRandomRoomId();
-              validRooms = [{ id: firstId, name: "日常飯局夾錢 🍱", mode: "daily" }];
+              validRooms = [{ id: firstId, name: "日常飯局夾錢 🍱", mode: "daily", isProRoom: false }];
             }
             setMyRooms(validRooms);
             const urlParams = new URLSearchParams(window.location.search);
@@ -631,8 +644,17 @@
         localStorage.setItem("copay_pro_travel_unlocked", isPro ? "true" : "false");
       }, [isPro]);
 
+      // 確保 Pro 用戶在旅遊房內時，無論 Pro 狀態何時完成雲端同步，都會寫入 isProRoom: true
       useEffect(() => {
-        if (!roomId || !groupName) return;
+        if (syncStatus === "synced" && isPro && roomId && roomMode === "travel" && !isProRoom) {
+          db.ref(`copay_rooms/${roomId}`).update({ isProRoom: true });
+          setIsProRoom(true);
+        }
+      }, [syncStatus, isPro, roomId, roomMode, isProRoom]);
+
+      // 僅於同步完成後更新本機房間列表，避免切換房間時將舊房的 isProRoom 覆蓋到新房
+      useEffect(() => {
+        if (!roomId || !groupName || syncStatus !== "synced") return;
         setMyRooms(prev => {
           const exists = prev.some(r => r.id === roomId);
           if (exists) {
@@ -641,7 +663,7 @@
             return [...prev, { id: roomId, name: groupName, mode: roomMode, isProRoom }];
           }
         });
-      }, [roomId, groupName, roomMode, isProRoom]);
+      }, [roomId, groupName, roomMode, isProRoom, syncStatus]);
 
       const fetchLiveExchangeRates = () => {
         setRateUpdatedText("更新中...");
@@ -700,8 +722,9 @@
             const rawMode = data.roomMode === "travel" || data.roomMode === "triptab" ? "travel" : "daily";
             setGroupName(data.groupName || (rawMode === "travel" ? "東京之旅 ✈️" : "日常飯局夾錢 🍱"));
 
-            const remoteIsProRoom = !!data.isProRoom;
-            if (rawMode === "travel" && isPro && !remoteIsProRoom) {
+            // 凡已存在的海外旅遊房皆由 Pro 用戶建立，除非明確為 false，否則視為 Pro 共享房間
+            const remoteIsProRoom = rawMode === "travel" ? (data.isProRoom !== false) : !!data.isProRoom;
+            if (rawMode === "travel" && isPro && data.isProRoom !== true) {
               db.ref(`copay_rooms/${roomId}`).update({ isProRoom: true });
               setIsProRoom(true);
             } else {
@@ -813,7 +836,7 @@
         const newTotalPool = members.reduce((sum, m) => sum + (Number(tempContributions[m]) || 0), 0);
 
         if (newTotalPool + 0.05 < poolStats.totalSpentFromPoolHKD) {
-          alert(`⚠️ 無法調低公數金額！\n目前已消費 HK$ ${Math.round(poolStats.totalSpentFromPoolHKD).toLocaleString()}，不能少過此數！`);
+          alert(`⚠️ 無法調低公數金額！\n目前已消費 HK$ ${formatHKD(poolStats.totalSpentFromPoolHKD)}，不能少過此數！`);
           return;
         }
         db.ref(`copay_rooms/${roomId}/poolContributions/${memberName}`).set(newVal);
@@ -913,19 +936,20 @@
 
       const createSeparateRoomWithMode = (customName, targetMode) => {
         const newId = generateRandomRoomId();
+        const isNewProRoom = targetMode === "travel" ? isPro : false;
         const initialRoomData = {
           roomId: newId, groupName: customName, roomMode: targetMode,
-          isProRoom: targetMode === "travel" ? isPro : false,
+          isProRoom: isNewProRoom,
           defaultCurrency: targetMode === "travel" ? "JPY" : "HKD", cardFeePercent: 1.95,
           members: DEFAULT_MEMBERS, expenses: {}, customRates: {}, paidMap: {}, poolContributions: {},
           poolDate: new Date().toISOString().split("T")[0], createdAt: Date.now(), lastUpdated: Date.now()
         };
         db.ref(`copay_rooms/${newId}`).set(initialRoomData);
-        setMyRooms(prev => [...prev, { id: newId, name: customName, mode: targetMode, isProRoom: targetMode === "travel" ? isPro : false }]);
+        setMyRooms(prev => [...prev, { id: newId, name: customName, mode: targetMode, isProRoom: isNewProRoom }]);
         setRoomId(newId);
         setGroupName(customName);
         setRoomMode(targetMode);
-        setIsProRoom(targetMode === "travel" ? isPro : false);
+        setIsProRoom(isNewProRoom);
         setCurrency(targetMode === "travel" ? "JPY" : "HKD");
         setActiveTab("expenses");
       };
@@ -945,6 +969,7 @@
         setShowCreateRoomModal(false);
       };
 
+      // 修正：輸入已存在的房間代碼時直接進入（與按邀請連結行為一致），不再對已存在的 Pro 旅遊房彈出付費牆
       const handleJoinRoomByCode = (e) => {
         e.preventDefault();
         const cleanCode = sanitizeRoomId(joinRoomCodeInput);
@@ -953,16 +978,41 @@
         db.ref(`copay_rooms/${cleanCode}`).once("value", (snapshot) => {
           const remoteData = snapshot.val();
           if (!remoteData) return alert("找不到此房間！");
-          const remoteMode = remoteData.roomMode;
-          const remoteIsProRoom = !!remoteData.isProRoom;
+          const remoteMode = remoteData.roomMode === "travel" || remoteData.roomMode === "triptab" ? "travel" : "daily";
+          const remoteIsProRoom = remoteMode === "travel" ? (remoteData.isProRoom !== false) : !!remoteData.isProRoom;
 
-          if ((remoteMode === "travel" || remoteMode === "triptab") && !isPro && !remoteIsProRoom) {
+          if (remoteMode === "travel" && !isPro && !remoteIsProRoom) {
             triggerPaywall(null, `房間 #${cleanCode} 屬於「Copay Travel 海外旅遊房間」。請先解鎖！`, () => {
               setRoomId(cleanCode); setJoinRoomCodeInput(""); setActiveTab("expenses");
             });
             return;
           }
           setRoomId(cleanCode); setJoinRoomCodeInput(""); setActiveTab("expenses");
+        });
+      };
+
+      // 修正：點擊房間列表中的旅遊房時，改以雲端實時狀態為準，避免因本機舊快取誤彈付費牆
+      const handleSwitchToTravelRoom = (r) => {
+        if (isPro) {
+          setRoomId(r.id);
+          setActiveTab("expenses");
+          return;
+        }
+        db.ref(`copay_rooms/${r.id}`).once("value", (snapshot) => {
+          const remoteData = snapshot.val();
+          if (!remoteData) {
+            alert("找不到此房間，可能已被刪除！");
+            return;
+          }
+          const remoteIsProRoom = remoteData.isProRoom !== false;
+          if (!remoteIsProRoom) {
+            triggerPaywall(null, "此房間並未升級為 Pro 房間，請先解鎖 Copay Travel！", () => {
+              setRoomId(r.id); setActiveTab("expenses");
+            });
+            return;
+          }
+          setRoomId(r.id);
+          setActiveTab("expenses");
         });
       };
 
@@ -985,7 +1035,7 @@
         csv += "單據日期(DD/MM/YYYY),類別,項目名稱,原幣金額,貨幣,折合港幣(HKD),墊支人(狀態),參與分攤成員,進階拆帳備註\n";
 
         chartAndReportData.list.forEach(e => {
-          const hkd = Math.round(toHKD(Number(e.amount), e.currency));
+          const hkd = roundTo1(toHKD(Number(e.amount), e.currency)).toFixed(1);
           const payerStatus = (e.payer !== POOL_PAYER_KEY && !members.includes(e.payer)) ? `${e.payer} (已刪除)` : e.payer;
           const splitsText = (e.splitWith || []).filter(p => members.includes(p)).join(" / ");
           const adjNotes = e.splitAdjustments ? Object.entries(e.splitAdjustments).filter(([, v]) => Number(v) !== 0).map(([k, v]) => `${k}:${Number(v) > 0 ? '+' : ''}${v}`).join("; ") : "平分";
@@ -995,7 +1045,7 @@
         csv += "\n成員消費匯總 (包括已刪除但有事件紀錄之成員)\n";
         csv += "成員姓名,狀態,累計墊支(HKD),實際享用消費(HKD),淨結餘/負數顯示(HKD)\n";
         chartAndReportData.personArray.forEach(p => {
-          csv += `"${p.name}",${p.isDeleted ? "已刪除成員" : "現有成員"},${Math.round(p.paidHKD)},${Math.round(p.shareHKD)},${Math.round(p.netHKD)}\n`;
+          csv += `"${p.name}",${p.isDeleted ? "已刪除成員" : "現有成員"},${roundTo1(p.paidHKD).toFixed(1)},${roundTo1(p.shareHKD).toFixed(1)},${roundTo1(p.netHKD).toFixed(1)}\n`;
         });
 
         const link = document.createElement("a");
@@ -1039,7 +1089,7 @@
 
         if (payer === POOL_PAYER_KEY) {
           if (poolStats.totalContributedHKD <= 0) return setShowPoolModal(true);
-          if (expenseHKD > poolStats.rawRemainingHKD + 0.05) return alert(`🚫 公數錢包餘額不足！尚欠差額 HK$ ${(expenseHKD - poolStats.remainingPoolHKD).toFixed(1)}`);
+          if (expenseHKD > poolStats.rawRemainingHKD + 0.05) return alert(`🚫 公數錢包餘額不足！尚欠差額 HK$ ${formatHKD(expenseHKD - poolStats.remainingPoolHKD)}`);
         }
 
         let cleanedAdjustments = null;
@@ -1149,6 +1199,7 @@
 
       const toggleDayCollapse = (dateKey) => setCollapsedDays(prev => ({ ...prev, [dateKey]: !prev[dateKey] }));
 
+      // 修正：改以 0.1 HKD（毫子整數）進行債務對沖結算，保留小數點後一位，減少墊支人收款誤差
       const settlement = useMemo(() => {
         const balances = {}; const deletedPayersNegative = {};
         members.forEach(m => balances[m] = isTravelMode ? (Number(poolContributions[m]) || 0) : 0);
@@ -1173,19 +1224,26 @@
 
         const debtors = []; const creditors = [];
         Object.keys(balances).forEach(m => {
-          const val = Math.round(balances[m]);
-          if (val < -1) debtors.push({ name: m, amount: -val });
-          else if (val > 1) creditors.push({ name: m, amount: val });
+          const tenths = Math.round((balances[m] || 0) * 10);
+          if (tenths <= -1) debtors.push({ name: m, tenths: -tenths });
+          else if (tenths >= 1) creditors.push({ name: m, tenths: tenths });
         });
 
-        debtors.sort((a, b) => b.amount - a.amount); creditors.sort((a, b) => b.amount - a.amount);
+        debtors.sort((a, b) => b.tenths - a.tenths); creditors.sort((a, b) => b.tenths - a.tenths);
         const transactions = []; let i = 0, j = 0;
         while (i < debtors.length && j < creditors.length) {
           const deb = debtors[i]; const cred = creditors[j];
-          const settleAmt = Math.min(deb.amount, cred.amount);
-          transactions.push({ key: `${deb.name}_TO_${cred.name}`.replace(/[.#$\[\]\/]/g, "_"), from: deb.name, to: cred.name, amount: Math.round(settleAmt) });
-          deb.amount -= settleAmt; cred.amount -= settleAmt;
-          if (deb.amount === 0) i++; if (cred.amount === 0) j++;
+          const settleTenths = Math.min(deb.tenths, cred.tenths);
+          if (settleTenths > 0) {
+            transactions.push({
+              key: `${deb.name}_TO_${cred.name}`.replace(/[.#$\[\]\/]/g, "_"),
+              from: deb.name,
+              to: cred.name,
+              amount: settleTenths / 10
+            });
+          }
+          deb.tenths -= settleTenths; cred.tenths -= settleTenths;
+          if (deb.tenths === 0) i++; if (cred.tenths === 0) j++;
         }
         return { balances, deletedPayersNegative, transactions };
       }, [expenses, members, rates, poolContributions, isTravelMode, poolStats]);
@@ -1239,18 +1297,18 @@
       };
 
       const copyToWhatsApp = () => {
-        let text = `💰【${isTravelMode ? "Copay Travel 海外旅遊版" : "Copay Lite 日常版"} · ${groupName}】結算清單 📊\n房間代碼：#${roomId} ｜ 總開支：HK$ ${Math.round(totalHKD).toLocaleString()}\n`;
-        if (isTravelMode && poolStats.totalContributedHKD > 0) text += `🏦 公數總注資：HK$ ${Math.round(poolStats.totalContributedHKD).toLocaleString()} ｜ 公數結餘：HK$ ${Math.round(poolStats.remainingPoolHKD).toLocaleString()}\n`;
+        let text = `💰【${isTravelMode ? "Copay Travel 海外旅遊版" : "Copay Lite 日常版"} · ${groupName}】結算清單 📊\n房間代碼：#${roomId} ｜ 總開支：HK$ ${formatHKD(totalHKD)}\n`;
+        if (isTravelMode && poolStats.totalContributedHKD > 0) text += `🏦 公數總注資：HK$ ${formatHKD(poolStats.totalContributedHKD)} ｜ 公數結餘：HK$ ${formatHKD(poolStats.remainingPoolHKD)}\n`;
         text += `------------------------\n【過數指引 / FPS / PayMe】：\n`;
         if (settlement.transactions.length === 0) text += `✅ 大家帳目已平衡，互不相欠！\n`;
-        else settlement.transactions.forEach(t => text += !!paidMap[t.key] ? `✅ [已付清] ${t.from} 過數 HK$ ${t.amount.toLocaleString()} 畀 ${t.to}\n` : `⭕ [待過數] ${t.from} 需過數 HK$ ${t.amount.toLocaleString()} 畀 ${t.to}\n`);
+        else settlement.transactions.forEach(t => text += !!paidMap[t.key] ? `✅ [已付清] ${t.from} 過數 HK$ ${formatHKD(t.amount)} 畀 ${t.to}\n` : `⭕ [待過數] ${t.from} 需過數 HK$ ${formatHKD(t.amount)} 畀 ${t.to}\n`);
         navigator.clipboard.writeText(text); alert("已複製 WhatsApp 結算清單！📲");
       };
 
       const leaveRoomLocal = (idToRemove) => {
         setMyRooms(prev => {
           const next = prev.filter(r => r.id !== idToRemove);
-          if (next.length === 0) return [{ id: generateRandomRoomId(), name: "日常飯局夾錢 🍱", mode: "daily" }];
+          if (next.length === 0) return [{ id: generateRandomRoomId(), name: "日常飯局夾錢 🍱", mode: "daily", isProRoom: false }];
           return next;
         });
         if (roomId === idToRemove) {
@@ -1293,8 +1351,8 @@
                     <span className="font-bold text-[#2C261E] text-sm truncate">{exp.title}</span>
                   </div>
                   <div className="text-right shrink-0">
-                    <p className="font-black text-[#B5851D] text-sm">{(!exp.currency || exp.currency === "HKD") ? `HK$ ${Number(exp.amount).toLocaleString()}` : `${exp.currency} ${Number(exp.amount).toLocaleString()}`}</p>
-                    {exp.currency && exp.currency !== "HKD" && <p className="text-[10px] text-[#7D7465]">≈ HK$ {Math.round(toHKD(exp.amount, exp.currency)).toLocaleString()}</p>}
+                    <p className="font-black text-[#B5851D] text-sm">{(!exp.currency || exp.currency === "HKD") ? `HK$ ${Number(exp.amount).toLocaleString("en-US", { maximumFractionDigits: 2 })}` : `${exp.currency} ${Number(exp.amount).toLocaleString("en-US", { maximumFractionDigits: 2 })}`}</p>
+                    {exp.currency && exp.currency !== "HKD" && <p className="text-[10px] text-[#7D7465]">≈ HK$ {formatHKD(toHKD(exp.amount, exp.currency))}</p>}
                   </div>
                 </div>
                 <div className="text-[11px] text-[#7D7465] mt-0.5 space-y-0.5">
@@ -1335,7 +1393,7 @@
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      <span className={`font-black text-xs sm:text-sm ${isPaid ? "line-through text-emerald-600" : "text-[#B5851D]"}`}>HK$ {t.amount.toLocaleString()}</span>
+                      <span className={`font-black text-xs sm:text-sm ${isPaid ? "line-through text-emerald-600" : "text-[#B5851D]"}`}>HK$ {formatHKD(t.amount)}</span>
                       <button type="button" onClick={() => toggleSettlementPaid(t.key)} className={`shrink-0 w-8 h-8 rounded-full text-sm font-black flex items-center justify-center transition shadow-sm ${isPaid ? "bg-emerald-500 text-white" : "bg-white border border-[#7FA8C4] text-[#376885] hover:bg-[#4B7B99] hover:text-white"}`}>✓</button>
                     </div>
                   </div>
@@ -1411,7 +1469,7 @@
               <div className="flex justify-between items-end gap-2">
                 <div className="min-w-0">
                   <p className="text-[11px] text-[#5C707B] font-bold mb-0.5">{isTravelMode ? "旅程總消費折合 (HKD)" : "總開支 (港幣 HK$)"}</p>
-                  <p className="text-2xl sm:text-3xl font-black text-[#26353D] truncate">HK$ {Math.round(totalHKD).toLocaleString()}</p>
+                  <p className="text-2xl sm:text-3xl font-black text-[#26353D] truncate">HK$ {formatHKD(totalHKD)}</p>
                   <p className="text-[10px] text-[#8799A3] font-semibold mt-0.5">共 {expenses.length} 筆消費</p>
                 </div>
                 <div className="text-right shrink-0">
@@ -1424,7 +1482,7 @@
                   <div className="flex justify-between items-center gap-2 mb-1.5">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <span className="text-xs font-bold text-[#26353D]">🏦 公數錢包可用餘額</span>
-                      <span className="text-[10px] bg-[#ECF2F5] px-2 py-0.5 rounded-full text-[#5C707B]">已用 HK$ {Math.round(poolStats.totalSpentFromPoolHKD).toLocaleString()}</span>
+                      <span className="text-[10px] bg-[#ECF2F5] px-2 py-0.5 rounded-full text-[#5C707B]">已用 HK$ {formatHKD(poolStats.totalSpentFromPoolHKD)}</span>
                     </div>
                     <button type="button" onClick={() => setShowPoolModal(true)} className="shrink-0 text-[10px] teal-pill font-black px-2.5 py-1 rounded-full">＋ 注資公數</button>
                   </div>
@@ -1432,7 +1490,7 @@
                     <div className="flex-1 h-2 bg-[#D5E2E8] rounded-full overflow-hidden">
                       <div className={`h-full transition-all duration-300 ${poolStats.remainingPoolHKD <= 0 ? "bg-rose-500" : "bg-gradient-to-r from-[#4B7B99] to-[#7BA69E]"}`} style={{ width: `${poolStats.totalContributedHKD > 0 ? Math.min(100, Math.max(0, (poolStats.remainingPoolHKD / poolStats.totalContributedHKD) * 100)) : 0}%` }} />
                     </div>
-                    <span className={`shrink-0 font-mono font-black text-sm ${poolStats.remainingPoolHKD <= 0 ? "text-rose-500" : "text-[#287D67]"}`}>HK$ {poolStats.remainingPoolHKD.toLocaleString()}</span>
+                    <span className={`shrink-0 font-mono font-black text-sm ${poolStats.remainingPoolHKD <= 0 ? "text-rose-500" : "text-[#287D67]"}`}>HK$ {formatHKD(poolStats.remainingPoolHKD)}</span>
                   </div>
                 </div>
               )}
@@ -1489,7 +1547,7 @@
                       </div>
                       <div className="flex items-center gap-2 w-full">
                         {!isTravelMode && <div className="shrink-0 bg-white/10 border border-white/15 rounded-2xl px-3 py-2.5 font-black text-sm text-[#78C3D2]">HK$</div>}
-                        <input type="number" inputMode="decimal" step="any" placeholder="輸入金額" value={amount} onChange={e => setAmount(e.target.value)} className={`flex-1 text-base bg-white/10 border rounded-2xl px-3.5 py-2.5 font-bold text-white focus:outline-none ${isExceedingPoolBalance ? "border-rose-400" : "border-white/15"}`} required />
+                        <input type="number" inputMode="decimal" step="any" placeholder="輸入金額 (可輸入小數)" value={amount} onChange={e => setAmount(e.target.value)} className={`flex-1 text-base bg-white/10 border rounded-2xl px-3.5 py-2.5 font-bold text-white focus:outline-none ${isExceedingPoolBalance ? "border-rose-400" : "border-white/15"}`} required />
                         {isTravelMode && (
                           <select value={currency} onChange={e => handleSelectDefaultCurrency(e.target.value)} className="shrink-0 teal-pill rounded-2xl px-3 py-2.5 text-xs font-black">
                             {sortedCurrencyKeys.map(c => <option key={c} value={c} className="text-slate-900">{c}</option>)}
@@ -1502,7 +1560,7 @@
                             <input type="checkbox" checked={addCardFee} onChange={e => setAddCardFee(e.target.checked)} className="rounded accent-[#4B7B99]" />
                             <span>💳 信用卡 (+{cardFeePercent}%)</span>
                           </label>
-                          {amount && currency !== "HKD" && <span className="text-[11px] font-bold text-amber-300">≈ HK$ {currentInputHKD.toFixed(1)}</span>}
+                          {amount && currency !== "HKD" && <span className="text-[11px] font-bold text-amber-300">≈ HK$ {formatHKD(currentInputHKD)}</span>}
                         </div>
                       )}
                     </div>
@@ -1511,7 +1569,7 @@
                         <label className="text-[10px] text-slate-300 font-bold">邊個墊支 / 出錢？</label>
                       </div>
                       <div className="flex gap-2 overflow-x-auto pb-1 scrollbar-none">
-                        {isTravelMode && <button type="button" onClick={() => setPayer(POOL_PAYER_KEY)} className={`px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border transition-colors ${payer === POOL_PAYER_KEY ? "gold-pill border-[#2D3842]" : "bg-[#F7F4EC] text-[#9C7316] border-[#EAE3D5]"}`}>{POOL_PAYER_KEY} (剩 HK${Math.round(poolStats.remainingPoolHKD)})</button>}
+                        {isTravelMode && <button type="button" onClick={() => setPayer(POOL_PAYER_KEY)} className={`px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border transition-colors ${payer === POOL_PAYER_KEY ? "gold-pill border-[#2D3842]" : "bg-[#F7F4EC] text-[#9C7316] border-[#EAE3D5]"}`}>{POOL_PAYER_KEY} (剩 HK${formatHKD(poolStats.remainingPoolHKD)})</button>}
                         {members.map(m => <button key={m} type="button" onClick={() => setPayer(m)} className={`px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors ${payer === m ? 'teal-pill' : 'bg-white/10 text-slate-300'}`}>{m}</button>)}
                       </div>
                       {isExceedingPoolBalance && (
@@ -1536,7 +1594,7 @@
                             {splitWith.map(m => (
                               <div key={m} className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded-xl border border-[#EAE3D5]">
                                 <span className="text-[11px] font-bold text-[#2C261E]">{m}</span>
-                                <input type="number" step="any" placeholder="0" value={splitAdjustments[m] || ""} onChange={e => handleAdjustmentChange(m, e.target.value)} className="w-16 text-right text-xs font-mono font-bold text-[#B5851D] focus:outline-none" />
+                                <input type="number" inputMode="decimal" step="any" placeholder="0" value={splitAdjustments[m] || ""} onChange={e => handleAdjustmentChange(m, e.target.value)} className="w-16 text-right text-xs font-mono font-bold text-[#B5851D] focus:outline-none" />
                               </div>
                             ))}
                           </div>
@@ -1564,7 +1622,7 @@
                                 <span className="text-xs font-bold text-[#2C261E]">{group.ukDate} ({group.items.length} 筆)</span>
                               </div>
                               <div className="flex items-center gap-2">
-                                <span className="text-xs font-black text-[#B5851D]">HK$ {Math.round(group.dayTotalHKD).toLocaleString()}</span>
+                                <span className="text-xs font-black text-[#B5851D]">HK$ {formatHKD(group.dayTotalHKD)}</span>
                                 <span className="text-[10px] text-[#8C8273] transition-transform duration-200" style={{ transform: isCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)' }}>▼</span>
                               </div>
                             </button>
@@ -1619,7 +1677,7 @@
                           return <circle key={item.category} cx="50" cy="50" r={radius} stroke={CHART_COLORS[idx % CHART_COLORS.length]} strokeWidth="12" fill="transparent" strokeDasharray={strokeDasharray} strokeDashoffset={strokeDashoffset} className="transition-all duration-700 ease-out" />;
                         })}
                       </svg>
-                      <div className="absolute inset-0 flex flex-col items-center justify-center"><span className="text-[9px] text-slate-300">總消費</span><span className="text-[11px] font-black text-white">HK${Math.round(chartAndReportData.totalFilteredHKD).toLocaleString()}</span></div>
+                      <div className="absolute inset-0 flex flex-col items-center justify-center"><span className="text-[9px] text-slate-300">總消費</span><span className="text-[10px] font-black text-white">HK${formatHKD(chartAndReportData.totalFilteredHKD)}</span></div>
                     </div>
                     <div className="flex-1 space-y-1.5 text-xs">
                       {chartAndReportData.categoryBreakdown.map((item, idx) => (
@@ -1634,7 +1692,7 @@
                         const barWidth = chartAndReportData.maxShareHKD > 0 ? Math.max(8, Math.round((p.shareHKD / chartAndReportData.maxShareHKD) * 100)) : 0;
                         return (
                           <div key={p.name} className="bg-white/5 p-3 rounded-2xl border border-white/10 space-y-1.5">
-                            <div className="flex justify-between items-center text-xs"><div className="flex items-center gap-1.5"><span className="font-bold text-white">{index + 1}. {p.name}</span>{p.isDeleted && <span className="text-[9px] bg-rose-100 text-rose-600 px-1.5 py-0.5 rounded">已刪除</span>}</div><span className="font-black text-white">HK$ {Math.round(p.shareHKD).toLocaleString()}</span></div>
+                            <div className="flex justify-between items-center text-xs"><div className="flex items-center gap-1.5"><span className="font-bold text-white">{index + 1}. {p.name}</span>{p.isDeleted && <span className="text-[9px] bg-rose-100 text-rose-600 px-1.5 py-0.5 rounded">已刪除</span>}</div><span className="font-black text-white">HK$ {formatHKD(p.shareHKD)}</span></div>
                             <div className="w-full h-1.5 bg-[#D5E2E8] rounded-full overflow-hidden"><div className="h-full bg-gradient-to-r from-[#4B7B99] to-[#7BA69E] rounded-full transition-all duration-700 ease-out" style={{ width: `${barWidth}%` }} /></div>
                           </div>
                         );
@@ -1647,11 +1705,13 @@
                   <h3 className="font-bold text-white text-sm mb-3 border-b border-white/10 pb-2.5">📊 個人墊支與應付結餘</h3>
                   <div className="space-y-2.5">
                     {members.map(m => {
-                      const net = Math.round(settlement.balances[m] || 0); const isPositive = net > 0;
+                      const net = roundTo1(settlement.balances[m] || 0);
+                      const isZero = Math.abs(net) < 0.05;
+                      const isPositive = net > 0;
                       return (
                         <div key={m} className="flex justify-between items-center text-sm py-2 border-b border-white/10 last:border-none gap-2">
                           <span className="font-bold text-white truncate">{m}</span>
-                          <span className={`shrink-0 font-bold px-3 py-1 rounded-full text-xs whitespace-nowrap ${net === 0 ? 'bg-white/10 text-slate-300' : isPositive ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-500'}`}>{net === 0 ? '收支平衡' : isPositive ? `應收 HK$ ${net.toLocaleString()}` : `-HK$ ${Math.abs(net).toLocaleString()} (補交)`}</span>
+                          <span className={`shrink-0 font-bold px-3 py-1 rounded-full text-xs whitespace-nowrap ${isZero ? 'bg-white/10 text-slate-300' : isPositive ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-500'}`}>{isZero ? '收支平衡' : isPositive ? `應收 HK$ ${formatHKD(net)}` : `-HK$ ${formatHKD(Math.abs(net))} (補交)`}</span>
                         </div>
                       );
                     })}
@@ -1727,7 +1787,7 @@
                           <button onClick={(e) => { e.stopPropagation(); setManagingRoomId(null); }} className="w-full text-xs font-bold text-slate-400 mt-1">取消操作</button>
                         </div>
                       ) : (
-                        <button key={r.id} type="button" onClick={() => { if (!isPro && !r.isProRoom) return triggerPaywall(null, "此房間並未升級為 Pro 房間，請先解鎖 Copay Travel！", () => { setRoomId(r.id); setActiveTab("expenses"); }); setRoomId(r.id); setActiveTab("expenses"); }} className={`w-full p-3.5 rounded-2xl border text-left flex justify-between items-center gap-2 transition ${isCurrent ? "bg-[#F5E6B8] border-[#7FA8C4]" : "bg-white/5 border-white/10 hover:bg-white/10"}`}>
+                        <button key={r.id} type="button" onClick={() => handleSwitchToTravelRoom(r)} className={`w-full p-3.5 rounded-2xl border text-left flex justify-between items-center gap-2 transition ${isCurrent ? "bg-[#F5E6B8] border-[#7FA8C4]" : "bg-white/5 border-white/10 hover:bg-white/10"}`}>
                           <div className="min-w-0">
                             <div className="font-bold text-sm flex items-center gap-2"><span className={`truncate ${isCurrent ? "text-[#2C261E]" : "text-white"}`}>✈️ {r.name}</span></div>
                             <div className="text-[11px] text-slate-300 font-mono mt-0.5">代碼：#{r.id}</div>
@@ -1839,7 +1899,7 @@
                   <>
                     <div className="glass-dark p-4 sm:p-5 rounded-3xl flex justify-between items-center">
                       <h3 className="font-bold text-amber-300 text-sm">💳 信用卡手續費 (%)</h3>
-                      <input type="number" step="0.05" value={cardFeePercent} onChange={e => handleCardFeePercentChange(e.target.value)} className="w-16 text-right bg-[#F7F4EC] rounded-xl px-2 py-1.5 font-mono text-sm text-amber-300 focus:outline-none" />
+                      <input type="number" inputMode="decimal" step="any" value={cardFeePercent} onChange={e => handleCardFeePercentChange(e.target.value)} className="w-16 text-right bg-[#F7F4EC] rounded-xl px-2 py-1.5 font-mono text-sm text-amber-300 focus:outline-none" />
                     </div>
                     <div className="glass-dark p-4 sm:p-5 rounded-3xl space-y-3.5">
                       <div className="flex justify-between items-center border-b border-white/10 pb-2.5">
@@ -1848,7 +1908,7 @@
                       </div>
                       <form onSubmit={handleAddCustomCurrency} className="flex gap-2 bg-white/5 p-2 rounded-2xl">
                         <input type="text" maxLength="3" placeholder="代號" value={newCurCode} onChange={e => setNewCurCode(e.target.value.toUpperCase())} className="w-16 text-xs bg-white rounded-xl px-2 py-2 font-mono uppercase text-center focus:outline-none" />
-                        <input type="number" step="any" placeholder="匯率" value={newCurRate} onChange={e => setNewCurRate(e.target.value)} className="flex-1 text-xs bg-white rounded-xl px-2.5 py-2 focus:outline-none" />
+                        <input type="number" inputMode="decimal" step="any" placeholder="匯率" value={newCurRate} onChange={e => setNewCurRate(e.target.value)} className="flex-1 text-xs bg-white rounded-xl px-2.5 py-2 focus:outline-none" />
                         <button type="submit" className="teal-pill text-xs font-black px-3 py-2 rounded-xl">＋加入</button>
                       </form>
                       <div className="grid grid-cols-2 gap-2 pt-1">
@@ -1857,7 +1917,7 @@
                           return (
                             <div key={cur} onClick={() => handleSelectDefaultCurrency(cur)} className={`flex justify-between items-center p-2 rounded-2xl border cursor-pointer ${isDefaultCur ? "bg-[#F5E6B8] border-[#7FA8C4]" : "bg-white/5 border-white/10"}`}>
                               <span className={`font-black text-xs ${isDefaultCur ? "text-[#2C261E]" : "text-slate-200"}`}>{cur}</span>
-                              <input type="number" step="0.0001" value={rates[cur]} onClick={e => e.stopPropagation()} onChange={e => handleRateChange(cur, e.target.value)} className="w-16 text-right bg-white rounded-lg px-1.5 py-1 font-mono font-bold text-xs text-[#2C261E] focus:outline-none" />
+                              <input type="number" inputMode="decimal" step="any" value={rates[cur]} onClick={e => e.stopPropagation()} onChange={e => handleRateChange(cur, e.target.value)} className="w-16 text-right bg-white rounded-lg px-1.5 py-1 font-mono font-bold text-xs text-[#2C261E] focus:outline-none" />
                             </div>
                           );
                         })}
@@ -1944,19 +2004,19 @@
               <div className="glass-dark max-w-sm w-full rounded-[2rem] p-5 sm:p-6 space-y-4 animate-scale-in">
                 <div className="flex justify-between items-start"><h3 className="font-black text-base text-amber-300">🏦 公數錢包管理</h3><button onClick={() => setShowPoolModal(false)} className="text-white text-xl">×</button></div>
                 <div className="bg-white/5 border border-white/10 rounded-2xl p-3.5 grid grid-cols-3 gap-2 text-center">
-                  <div><div className="text-[10px] text-slate-300">總注資 (HK$)</div><div className="font-black text-sm text-white">{Math.round(poolStats.totalContributedHKD).toLocaleString()}</div></div>
-                  <div><div className="text-[10px] text-slate-300">已消費 (HK$)</div><div className="font-black text-sm text-amber-300">{Math.round(poolStats.totalSpentFromPoolHKD).toLocaleString()}</div></div>
-                  <div><div className="text-[10px] text-slate-300">可用餘額 (HK$)</div><div className="font-black text-sm text-emerald-300">{poolStats.remainingPoolHKD.toLocaleString()}</div></div>
+                  <div><div className="text-[10px] text-slate-300">總注資 (HK$)</div><div className="font-black text-sm text-white">{formatHKD(poolStats.totalContributedHKD)}</div></div>
+                  <div><div className="text-[10px] text-slate-300">已消費 (HK$)</div><div className="font-black text-sm text-amber-300">{formatHKD(poolStats.totalSpentFromPoolHKD)}</div></div>
+                  <div><div className="text-[10px] text-slate-300">可用餘額 (HK$)</div><div className="font-black text-sm text-emerald-300">{formatHKD(poolStats.remainingPoolHKD)}</div></div>
                 </div>
                 <form onSubmit={handleBatchTopUpPool} className="flex gap-2">
-                  <input type="number" step="any" placeholder="全體每人注資金額" value={poolTopUpAmount} onChange={e => setPoolTopUpAmount(e.target.value)} className="flex-1 text-xs bg-white/10 border border-white/15 rounded-xl px-3 py-2.5 text-white focus:outline-none" />
+                  <input type="number" inputMode="decimal" step="any" placeholder="全體每人注資金額" value={poolTopUpAmount} onChange={e => setPoolTopUpAmount(e.target.value)} className="flex-1 text-xs bg-white/10 border border-white/15 rounded-xl px-3 py-2.5 text-white focus:outline-none" />
                   <button type="submit" className="teal-pill text-xs font-black px-3.5 py-2.5 rounded-xl active:scale-98">＋ 加碼</button>
                 </form>
                 <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
                   {members.map(m => (
                     <div key={m} className="flex justify-between items-center bg-white/5 px-3 py-2 rounded-xl border border-white/10 gap-2">
                       <span className="text-xs font-bold text-white truncate">{m}</span>
-                      <input type="number" step="any" value={poolContributions[m] || 0} onChange={e => handleMemberPoolChange(m, e.target.value)} className="w-24 text-right bg-white rounded-lg px-2 py-1 font-mono font-bold text-xs text-amber-300 focus:outline-none" />
+                      <input type="number" inputMode="decimal" step="any" value={poolContributions[m] || 0} onChange={e => handleMemberPoolChange(m, e.target.value)} className="w-24 text-right bg-white rounded-lg px-2 py-1 font-mono font-bold text-xs text-amber-300 focus:outline-none" />
                     </div>
                   ))}
                 </div>
